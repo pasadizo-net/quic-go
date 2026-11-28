@@ -53,6 +53,8 @@ func toQlogAckFrame(f *wire.AckFrame) *qlog.AckFrame {
 		ECNCE:     f.ECNCE,
 		ECT0:      f.ECT0,
 		ECT1:      f.ECT1,
+		IsPathAck: f.IsPathAck,
+		PathID:    f.PathID,
 	}
 	return ack
 }

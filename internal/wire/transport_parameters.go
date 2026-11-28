@@ -54,6 +54,8 @@ const (
 	legacyResetStreamAtParameterID transportParameterID = 0x17f7586d2cb571
 	// https://datatracker.ietf.org/doc/draft-ietf-quic-ack-frequency/11/
 	minAckDelayParameterID transportParameterID = 0xff04de1b
+	// RFC 10069
+	initialMaxPathIDParameterID transportParameterID = 0x3e
 )
 
 // PreferredAddress is the value encoding in the preferred_address transport parameter
@@ -94,6 +96,11 @@ type TransportParameters struct {
 	MaxDatagramFrameSize protocol.ByteCount // RFC 9221
 	EnableResetStreamAt  bool               // https://datatracker.ietf.org/doc/draft-ietf-quic-reliable-stream-reset/09/
 	MinAckDelay          *time.Duration
+
+	// EnableMultipath says if initial_max_path_id (RFC 10069) is sent,
+	// and InitialMaxPathID is its value.
+	EnableMultipath  bool
+	InitialMaxPathID protocol.PathID
 
 	// ChromeFingerprint makes Marshal encode the parameters the way Google
 	// Chrome does. Client side only; see marshalChrome.
@@ -214,6 +221,20 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 			}
 			p.RetrySourceConnectionID = protocol.ParseConnectionID(b[:paramLen])
 			b = b[paramLen:]
+		case initialMaxPathIDParameterID:
+			val, l, err := quicvarint.Parse(b)
+			if err != nil {
+				return err
+			}
+			if l != int(paramLen) {
+				return fmt.Errorf("inconsistent transport parameter length for initial_max_path_id")
+			}
+			if val > protocol.MaxPathIDValue {
+				return fmt.Errorf("invalid value for initial_max_path_id: %d (maximum %d)", val, uint64(protocol.MaxPathIDValue))
+			}
+			p.EnableMultipath = true
+			p.InitialMaxPathID = protocol.PathID(val)
+			b = b[l:]
 		case resetStreamAtParameterID, legacyResetStreamAtParameterID:
 			if paramLen != 0 {
 				return fmt.Errorf("wrong length for reset_stream_at: %d (expected empty)", paramLen)
@@ -472,6 +493,9 @@ func (p *TransportParameters) Marshal(pers protocol.Perspective) []byte {
 	}
 	if p.MinAckDelay != nil {
 		b = p.marshalVarintParam(b, minAckDelayParameterID, uint64(*p.MinAckDelay/time.Microsecond))
+	}
+	if p.EnableMultipath {
+		b = p.marshalVarintParam(b, initialMaxPathIDParameterID, uint64(p.InitialMaxPathID))
 	}
 
 	if pers == protocol.PerspectiveClient && len(AdditionalTransportParametersClient) > 0 {

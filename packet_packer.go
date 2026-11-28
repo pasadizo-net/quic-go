@@ -30,6 +30,11 @@ type packer interface {
 	PackPathProbePacket(protocol.ConnectionID, []ackhandler.Frame, protocol.Version) (shortHeaderPacket, *udp.PacketBuffer, error)
 	PackMTUProbePacket(ping ackhandler.Frame, size protocol.ByteCount, v protocol.Version) (shortHeaderPacket, *udp.PacketBuffer, error)
 
+	// multipath extension, RFC 10069
+	AppendPathPacket(_ *udp.PacketBuffer, _ *packPath, onlyAck bool, maxPacketSize protocol.ByteCount, now monotime.Time, v protocol.Version) (shortHeaderPacket, error)
+	PackPathControlPacket(_ *packPath, _ []ackhandler.Frame, pad bool, maxPacketSize protocol.ByteCount, now monotime.Time, v protocol.Version) (shortHeaderPacket, *udp.PacketBuffer, error)
+	PackPathPTOProbePacket(_ *packPath, maxPacketSize protocol.ByteCount, now monotime.Time, v protocol.Version) (shortHeaderPacket, *udp.PacketBuffer, error)
+
 	SetToken([]byte)
 	SetMaxDatagramFrameSize(protocol.ByteCount)
 }

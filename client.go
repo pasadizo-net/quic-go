@@ -145,6 +145,7 @@ func setupTransportConn(c net.Conn, tlsConf *tls.Config, conf *Config) (*Transpo
 	if conf != nil && conf.ChromeParrot {
 		tr.ConnectionIDGenerator = ZeroLengthConnectionIDGenerator{}
 	}
+	multipathConnIDs(tr, conf)
 	return tr, nil
 }
 
@@ -164,5 +165,15 @@ func setupTransport(c net.PacketConn, tlsConf *tls.Config, conf *Config, created
 	if conf != nil && conf.ChromeParrot {
 		tr.ConnectionIDGenerator = ZeroLengthConnectionIDGenerator{}
 	}
+	multipathConnIDs(tr, conf)
 	return tr, nil
+}
+
+// multipathConnIDs makes a Transport that is used for one connection use connection IDs
+// when the connection announces the multipath extension, which forbids zero-length ones
+// (RFC 10069, Section 2.1). Such a Transport uses zero-length connection IDs otherwise.
+func multipathConnIDs(tr *Transport, conf *Config) {
+	if conf != nil && conf.EnableMultipath && tr.ConnectionIDGenerator == nil && tr.ConnectionIDLength == 0 {
+		tr.ConnectionIDLength = protocol.DefaultConnectionIDLength
+	}
 }

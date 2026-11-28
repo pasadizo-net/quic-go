@@ -134,6 +134,10 @@ func (f Frame) Encode(enc *jsontext.Encoder) error {
 		return encodeAckFrequencyFrame(enc, frame)
 	case *ImmediateAckFrame:
 		return encodeImmediateAckFrame(enc, frame)
+	case *wire.PathAbandonFrame, *wire.PathStatusFrame, *wire.PathNewConnectionIDFrame,
+		*wire.PathRetireConnectionIDFrame, *wire.MaxPathIDFrame, *wire.PathsBlockedFrame,
+		*wire.PathCIDsBlockedFrame:
+		return encodeMultipathFrame(enc, frame)
 	default:
 		panic("unknown frame type")
 	}
@@ -179,7 +183,13 @@ func encodeAckFrame(enc *jsontext.Encoder, f *AckFrame) error {
 	h := encoderHelper{enc: enc}
 	h.WriteToken(jsontext.BeginObject)
 	h.WriteToken(jsontext.String("frame_type"))
-	h.WriteToken(jsontext.String("ack"))
+	if f.IsPathAck {
+		h.WriteToken(jsontext.String("path_ack"))
+		h.WriteToken(jsontext.String("path_id"))
+		h.WriteToken(jsontext.Uint(uint64(f.PathID)))
+	} else {
+		h.WriteToken(jsontext.String("ack"))
+	}
 	if f.DelayTime > 0 {
 		h.WriteToken(jsontext.String("ack_delay"))
 		h.WriteToken(jsontext.Float(milliseconds(f.DelayTime)))
@@ -458,6 +468,8 @@ func frameTypeName(t wire.FrameType) string {
 		return "ping"
 	case wire.FrameTypeAck, wire.FrameTypeAckECN:
 		return "ack"
+	case wire.FrameTypePathAck, wire.FrameTypePathAckECN:
+		return "path_ack"
 	case wire.FrameTypeResetStream:
 		return "reset_stream"
 	case wire.FrameTypeStopSending:

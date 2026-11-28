@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -52,6 +53,9 @@ func validateConfig(config *Config) error {
 	if config.InitialPacketSize > protocol.MaxPacketBufferSize {
 		config.InitialPacketSize = protocol.MaxPacketBufferSize
 	}
+	if config.EnableMultipath && config.ChromeParrot {
+		return errors.New("multipath cannot be combined with ChromeParrot, which uses zero-length connection IDs")
+	}
 	// check that all QUIC versions are actually supported
 	for _, v := range config.Versions {
 		if !protocol.IsValidVersion(v) {
@@ -59,6 +63,16 @@ func validateConfig(config *Config) error {
 		}
 	}
 	return nil
+}
+
+// DefaultMaxPathID is the initial_max_path_id announced when Config.MaxPathID is zero.
+const DefaultMaxPathID = 7
+
+func maxPathID(config *Config) uint32 {
+	if config.MaxPathID == 0 {
+		return DefaultMaxPathID
+	}
+	return config.MaxPathID
 }
 
 // populateConfig populates fields in the quic.Config with their default values, if none are set
@@ -134,5 +148,7 @@ func populateConfig(config *Config) *Config {
 		MaxDatagramFrameSize:             config.MaxDatagramFrameSize,
 		DisablePathManager:               config.DisablePathManager,
 		ChromeParrot:                     config.ChromeParrot,
+		EnableMultipath:                  config.EnableMultipath,
+		MaxPathID:                        maxPathID(config),
 	}
 }

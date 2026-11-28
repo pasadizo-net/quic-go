@@ -32,6 +32,7 @@ import (
 type unpacker interface {
 	UnpackLongHeader(hdr *wire.Header, data []byte) (*unpackedPacket, error)
 	UnpackShortHeader(rcvTime monotime.Time, data []byte) (protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, []byte, error)
+	UnpackShortHeaderPath(rcvTime monotime.Time, data []byte, pathID protocol.PathID, largestPN protocol.PacketNumber) (protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, []byte, error)
 }
 
 type cryptoStreamHandler interface {
@@ -161,6 +162,10 @@ type Conn struct {
 	streamsMap      *streamsMap
 	connIDManager   *connIDManager
 	connIDGenerator *connIDGenerator
+
+	// mp is the state of the multipath extension (RFC 10069), set once both endpoints announced it.
+	mp                  *multipath
+	multipathNegotiated atomic.Bool
 
 	rttStats  *utils.RTTStats
 	connStats utils.ConnectionStats
@@ -358,6 +363,7 @@ var newConnection = func(
 		RetrySourceConnectionID:   retrySrcConnID,
 		EnableResetStreamAt:       conf.EnableStreamResetPartialDelivery,
 	}
+	s.announceMultipath(params)
 	if s.config.EnableDatagrams && !s.config.OmitMaxDatagramFrameSize {
 		params.MaxDatagramFrameSize = wire.MaxDatagramSize
 		if s.config.MaxDatagramFrameSize != 0 {
@@ -495,6 +501,7 @@ var newClientConnection = func(
 		InitialSourceConnectionID: srcConnID,
 		EnableResetStreamAt:       conf.EnableStreamResetPartialDelivery,
 	}
+	s.announceMultipath(params)
 	if s.config.EnableDatagrams && !s.config.OmitMaxDatagramFrameSize {
 		params.MaxDatagramFrameSize = wire.MaxDatagramSize
 		if s.config.MaxDatagramFrameSize != 0 {
@@ -702,6 +709,12 @@ runLoop:
 				break runLoop
 			}
 		}
+		if c.mp != nil {
+			if err := c.mp.onTimers(now); err != nil {
+				c.setCloseError(&closeError{err: err})
+				break runLoop
+			}
+		}
 
 		if keepAliveTime := c.nextKeepAliveTime(); !keepAliveTime.IsZero() && !now.Before(keepAliveTime) {
 			// send a PING frame since there is no activity in the connection
@@ -733,7 +746,7 @@ runLoop:
 			}
 		}
 
-		if c.sendQueue.WouldBlock() {
+		if c.sendQueueWouldBlock() {
 			// The send queue is still busy sending out packets. Wait until there's space to enqueue new packets.
 			sendQueueAvailable = c.sendQueue.Available()
 			// Cancel the pacing timer, as we can't send any more packets until the send queue is available again.
@@ -751,8 +764,8 @@ runLoop:
 			c.setCloseError(&closeError{err: err})
 			break runLoop
 		}
-		c.sentPacketHandler.UpdateAppLimited(now, c.sendQueue.WouldBlock() || c.framer.HasUnblockedStreamData() || c.datagramQueue.Peek() != nil)
-		if c.sendQueue.WouldBlock() {
+		c.updateAppLimited(now)
+		if c.sendQueueWouldBlock() {
 			// The send queue is still busy sending out packets. Wait until there's space to enqueue new packets.
 			sendQueueAvailable = c.sendQueue.Available()
 			// Cancel the pacing timer, as we can't send any more packets until the send queue is available again.
@@ -766,7 +779,13 @@ runLoop:
 	closeErr := c.closeErr.Load()
 	c.cryptoStreamHandler.Close()
 	c.sendQueue.Close() // close the send queue before sending the CONNECTION_CLOSE
+	if c.mp != nil {
+		c.mp.closeQueues()
+	}
 	c.handleCloseError(closeErr)
+	if c.mp != nil {
+		c.mp.close()
+	}
 	if c.qlogger != nil {
 		c.qlogger.Close()
 	}
@@ -812,6 +831,7 @@ func (c *Conn) ConnectionState() ConnectionState {
 	c.connState.SupportsStreamResetPartialDelivery.Local = c.config.EnableStreamResetPartialDelivery
 	c.connState.RequireStreamCreditRelease = c.config.RequireStreamCreditRelease
 	c.connState.GSO = c.conn.capabilities().GSO
+	c.connState.Multipath = c.multipathNegotiated.Load()
 	return c.connState
 }
 
@@ -862,6 +882,14 @@ type ConnectionStats struct {
 // ConnectionStats returns statistics about the connection.
 // It can be called concurrently with other connection operations.
 func (c *Conn) ConnectionStats() ConnectionStats {
+	stats := c.connectionStatsOfPath0()
+	if c.multipathNegotiated.Load() {
+		c.mp.addOtherPathStats(&stats)
+	}
+	return stats
+}
+
+func (c *Conn) connectionStatsOfPath0() ConnectionStats {
 	return ConnectionStats{
 		MinRTT:        c.rttStats.MinRTT(),
 		LatestRTT:     c.rttStats.LatestRTT(),
@@ -896,6 +924,10 @@ func (c *Conn) nextKeepAliveTime() monotime.Time {
 }
 
 func (c *Conn) maybeResetTimer() {
+	if c.mp != nil && c.mp.inUse {
+		c.resetTimerMultipath()
+		return
+	}
 	var deadline monotime.Time
 	if !c.handshakeComplete {
 		deadline = c.creationTime.Add(c.config.handshakeTimeout())
@@ -962,7 +994,7 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
 	c.mtuDiscoverer.Reset(initialPacketSize, c.maxMTU())
 	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), udp.PacketInfo{}, utils.DefaultLogger) // TODO: find a better way
-	if !c.config.DisablePathMTUDiscovery && c.conn.capabilities().DF {
+	if c.pathMTUDiscoveryEnabled() {
 		c.mtuDiscoverer.Start(now)
 	}
 	c.sendQueue.Close()
@@ -982,6 +1014,11 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 
 	c.connIDManager.SetHandshakeComplete()
 	c.connIDGenerator.SetHandshakeComplete(now.Add(3 * c.rttStats.PTO(false)))
+	if c.mp != nil {
+		if err := c.mp.issueConnIDs(); err != nil {
+			return err
+		}
+	}
 
 	if c.qlogger != nil {
 		c.qlogger.RecordEvent(qlog.ALPNInformation{
@@ -1037,7 +1074,7 @@ func (c *Conn) handleHandshakeConfirmed(now monotime.Time) error {
 		c.qlogger.RecordEvent(qlog.ConnectionStateUpdated{State: qlog.ConnectionStateHandshakeConfirmed})
 	}
 
-	if !c.config.DisablePathMTUDiscovery && c.conn.capabilities().DF {
+	if c.pathMTUDiscoveryEnabled() {
 		c.mtuDiscoverer.Start(now)
 	}
 	return nil
@@ -1235,6 +1272,13 @@ func (c *Conn) handleShortHeaderPacket(
 		}
 		return false, nil
 	}
+	if c.mp != nil {
+		if id, ok := c.connIDGenerator.PathOf(destConnID); ok {
+			var processed bool
+			processed, wasQueued, err = c.handleMultipathPacket(p, id, destConnID, isCoalesced, datagramPayloadChecksum)
+			return processed, err
+		}
+	}
 	pn, pnLen, keyPhase, data, err := c.unpacker.UnpackShortHeader(p.rcvTime, p.data)
 	if err != nil {
 		// Stateless reset packets (see RFC 9000, section 10.3):
@@ -1379,7 +1423,7 @@ func (c *Conn) handleShortHeaderPacket(
 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
 	c.mtuDiscoverer.Reset(initialPacketSize, c.maxMTU())
-	if !c.config.DisablePathMTUDiscovery && c.conn.capabilities().DF {
+	if c.pathMTUDiscoveryEnabled() {
 		c.mtuDiscoverer.Start(p.rcvTime)
 	}
 	c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
@@ -2080,6 +2124,9 @@ func (c *Conn) handleFrame(
 	case *wire.PathChallengeFrame:
 		pathChallenge = frame
 	case *wire.PathResponseFrame:
+		if c.mp != nil && c.mp.handlePathResponse(frame, rcvTime) {
+			break
+		}
 		err = c.handlePathResponseFrame(frame)
 	case *wire.NewTokenFrame:
 		err = c.handleNewTokenFrame(frame)
@@ -2089,6 +2136,13 @@ func (c *Conn) handleFrame(
 		err = c.connIDGenerator.Retire(frame.SequenceNumber, destConnID, rcvTime.Add(3*c.rttStats.PTO(false)))
 	case *wire.HandshakeDoneFrame:
 		err = c.handleHandshakeDoneFrame(rcvTime)
+	case *wire.PathAbandonFrame, *wire.PathStatusFrame, *wire.PathNewConnectionIDFrame,
+		*wire.PathRetireConnectionIDFrame, *wire.MaxPathIDFrame, *wire.PathsBlockedFrame,
+		*wire.PathCIDsBlockedFrame:
+		if c.mp == nil {
+			return nil, &qerr.TransportError{ErrorCode: qerr.ProtocolViolation, ErrorMessage: "multipath frame without multipath"}
+		}
+		err = c.mp.handleFrame(f, destConnID, rcvTime)
 	default:
 		err = fmt.Errorf("unexpected frame type: %s", reflect.ValueOf(&frame).Elem().Type().Name())
 	}
@@ -2297,9 +2351,15 @@ func (c *Conn) handleHandshakeDoneFrame(rcvTime monotime.Time) error {
 }
 
 func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) error {
+	if frame.IsPathAck && frame.PathID != 0 {
+		return c.mp.handlePathAck(frame, rcvTime)
+	}
 	acked1RTTPacket, err := c.sentPacketHandler.ReceivedAck(frame, encLevel, c.lastPacketReceivedTime)
 	if err != nil {
 		return err
+	}
+	if c.mp != nil && acked1RTTPacket {
+		c.mp.acked(c.mp.paths[0])
 	}
 	if !acked1RTTPacket {
 		return nil
@@ -2611,6 +2671,7 @@ func (c *Conn) applyTransportParameters() {
 	if c.mtuDiscoverer != nil {
 		c.mtuDiscoverer = newMTUDiscoverer(c.rttStats, c.mtuDiscoverer.CurrentSize(), c.maxMTU(), c.qlogger)
 	}
+	c.maybeEnableMultipath(params)
 }
 
 func (c *Conn) maxMTU() protocol.ByteCount {
@@ -2623,6 +2684,12 @@ func (c *Conn) maxMTU() protocol.ByteCount {
 
 func (c *Conn) triggerSending(now monotime.Time) error {
 	c.pacingDeadline = 0
+	if c.mp != nil {
+		c.mp.processRequests(now)
+		if c.mp.inUse {
+			return c.sendPacketsMultipath(now)
+		}
+	}
 
 	sendMode := c.sentPacketHandler.SendMode(now)
 	switch sendMode {
@@ -3054,6 +3121,9 @@ func (c *Conn) sendConnectionClose(e error) ([]byte, error) {
 	}
 	ecn := c.sentPacketHandler.ECNMode(packet.IsOnlyShortHeaderPacket())
 	c.logCoalescedPacket(packet, ecn)
+	if c.mp != nil {
+		c.mp.writeConnectionClose(packet.buffer.Data)
+	}
 	return packet.buffer.Data, c.conn.Write(packet.buffer.Data, 0, ecn)
 }
 
@@ -3306,6 +3376,9 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 	}
 	if c.peerParams.Load().DisableActiveMigration {
 		return nil, errors.New("server disabled connection migration")
+	}
+	if c.mp != nil {
+		return nil, errors.New("connection migration is not supported on a multipath connection, use OpenPath")
 	}
 	if err := t.init(false); err != nil {
 		return nil, err
