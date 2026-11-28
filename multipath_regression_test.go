@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -131,5 +132,43 @@ func TestMultipathPathRebinding(t *testing.T) {
 	st := pathStats(s.server, 1)
 	if st.RemoteAddr.String() != conn.second.LocalAddr().String() || !st.Validated {
 		t.Fatalf("the server's path 1 is %+v, want validated at %s", st, conn.second.LocalAddr())
+	}
+}
+
+// A failingConn returns an error for every write while failing, as a socket whose
+// interface went down or whose packets a local firewall rejects.
+type failingConn struct {
+	net.PacketConn
+	failing atomic.Bool
+}
+
+func (c *failingConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if c.failing.Load() {
+		return 0, &net.OpError{Op: "write", Net: "udp", Err: syscall.EPERM}
+	}
+	return c.PacketConn.WriteTo(b, addr)
+}
+
+// Write errors on path 0 count as packet loss once a second path exists: the
+// download goes on over path 1 instead of the connection closing.
+func TestMultipathWriteErrorOnPath0(t *testing.T) {
+	s := newMultipathConnsWith(t, multipathConfig(), multipathConfig(), func(c net.PacketConn) net.PacketConn { return &failingConn{PacketConn: c} })
+	path0 := s.wrapped.(*failingConn)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := s.client.OpenPath(ctx, &Transport{Conn: mpListenUDP(t, "127.0.0.2")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	download(t, s.client, 1<<20, nil)
+	var failed atomic.Bool
+	gap := download(t, s.client, 8<<20, func(received uint64) {
+		if received > 2<<20 && !failed.Load() {
+			failed.Store(true)
+			path0.failing.Store(true)
+		}
+	})
+	t.Logf("longest stall after path 0 failed: %s", gap)
+	if err := context.Cause(s.client.Context()); err != nil {
+		t.Fatalf("the connection closed: %v", err)
 	}
 }

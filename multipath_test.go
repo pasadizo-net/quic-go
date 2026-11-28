@@ -81,11 +81,18 @@ func mpListenUDP(t *testing.T, ip string) *blockableConn {
 type multipathSetup struct {
 	client, server *Conn
 	path0          *blockableConn // the client's socket of path 0
+	wrapped        net.PacketConn // path0 as wrapped by newMultipathConnsWith
 }
 
 // newMultipathConns dials a multipath connection between two Transports on the loopback
 // interface. Each stream the client opens receives the number of bytes it asks for.
 func newMultipathConns(t *testing.T, clientConf, serverConf *Config) *multipathSetup {
+	t.Helper()
+	return newMultipathConnsWith(t, clientConf, serverConf, nil)
+}
+
+// newMultipathConnsWith is newMultipathConns with the client's socket of path 0 wrapped by wrap.
+func newMultipathConnsWith(t *testing.T, clientConf, serverConf *Config, wrap func(net.PacketConn) net.PacketConn) *multipathSetup {
 	t.Helper()
 	serverTLS, clientTLS := multipathTLSConfigs(t)
 	serverTr := &Transport{Conn: mpListenUDP(t, "127.0.0.1")}
@@ -125,7 +132,11 @@ func newMultipathConns(t *testing.T, clientConf, serverConf *Config) *multipathS
 	}()
 
 	path0 := mpListenUDP(t, "127.0.0.1")
-	clientTr := &Transport{Conn: path0}
+	var clientConn net.PacketConn = path0
+	if wrap != nil {
+		clientConn = wrap(path0)
+	}
+	clientTr := &Transport{Conn: clientConn}
 	t.Cleanup(func() { clientTr.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -135,7 +146,7 @@ func newMultipathConns(t *testing.T, clientConf, serverConf *Config) *multipathS
 	}
 	t.Cleanup(func() { client.CloseWithError(0, "") })
 	server := <-serverConns
-	return &multipathSetup{client: client, server: server, path0: path0}
+	return &multipathSetup{client: client, server: server, path0: path0, wrapped: clientConn}
 }
 
 // download asks the server for size bytes and returns the longest time no data arrived.

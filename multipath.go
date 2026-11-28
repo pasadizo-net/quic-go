@@ -429,6 +429,7 @@ func (m *multipath) open(p *mpPath, conn sendConn, cc congestion.CongestionContr
 	c := m.c
 	p.conn = conn
 	p.sendQueue = newSendQueue(conn)
+	setLossOnWriteError(p.sendQueue)
 	p.stats = &utils.ConnectionStats{}
 	p.rttStats = utils.NewRTTStats()
 	p.rttStats.SetInitialRTT(c.rttStats.SmoothedRTT())
@@ -484,7 +485,16 @@ func (m *multipath) startUsing() {
 		return
 	}
 	m.inUse = true
+	setLossOnWriteError(m.queueOf(m.paths[0]))
 	m.forwardAvailable(m.paths[0], nil)
+}
+
+// setLossOnWriteError makes a write error on a path's socket a packet loss, so that
+// one failing path does not close a connection that has other paths.
+func setLossOnWriteError(q sender) {
+	if sq, ok := q.(*sendQueue); ok {
+		sq.lossOnWriteError.Store(true)
+	}
 }
 
 // forwardAvailable wakes the run loop when a send queue that was full has room again.

@@ -999,6 +999,9 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 	}
 	c.sendQueue.Close()
 	c.sendQueue = newSendQueue(c.conn)
+	if c.mp != nil && c.mp.inUse {
+		setLossOnWriteError(c.sendQueue)
+	}
 	go func() {
 		if err := c.sendQueue.Run(); err != nil {
 			c.destroyImpl(err)
