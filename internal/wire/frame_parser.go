@@ -18,6 +18,7 @@ type FrameParser struct {
 	supportsDatagrams     bool
 	supportsResetStreamAt bool
 	supportsAckFrequency  bool
+	supportsMultipath     bool
 
 	// To avoid allocating when parsing, keep a single ACK frame struct.
 	// It is used over and over again.
@@ -66,7 +67,8 @@ func (p *FrameParser) ParseType(b []byte, encLevel protocol.EncryptionLevel) (Fr
 		valid := ft.isValidRFC9000() ||
 			(p.supportsDatagrams && ft.IsDatagramFrameType()) ||
 			(p.supportsResetStreamAt && ft == FrameTypeResetStreamAt) ||
-			(p.supportsAckFrequency && (ft == FrameTypeAckFrequency || ft == FrameTypeImmediateAck))
+			(p.supportsAckFrequency && (ft == FrameTypeAckFrequency || ft == FrameTypeImmediateAck)) ||
+			(p.supportsMultipath && ft.IsMultipathFrameType())
 		if !valid {
 			return 0, parsed, &qerr.TransportError{
 				ErrorCode:    qerr.FrameEncodingError,
@@ -104,7 +106,23 @@ func (p *FrameParser) ParseAckFrame(frameType FrameType, data []byte, encLevel p
 		ackDelayExponent = protocol.DefaultAckDelayExponent
 	}
 	p.ackFrame.Reset()
-	l, err := parseAckFrame(p.ackFrame, data, frameType, ackDelayExponent, v)
+	var l int
+	if frameType.IsPathAckFrameType() {
+		id, n, err := parsePathID(data)
+		if err != nil {
+			return nil, n, &qerr.TransportError{
+				ErrorCode:    qerr.FrameEncodingError,
+				FrameType:    uint64(frameType),
+				ErrorMessage: err.Error(),
+			}
+		}
+		p.ackFrame.IsPathAck = true
+		p.ackFrame.PathID = id
+		data = data[n:]
+		l = n
+	}
+	n, err := parseAckFrame(p.ackFrame, data, frameType, ackDelayExponent, v)
+	l += n
 	if err != nil {
 		return nil, l, &qerr.TransportError{
 			ErrorCode:    qerr.FrameEncodingError,
@@ -176,6 +194,10 @@ func (p *FrameParser) ParseLessCommonFrame(frameType FrameType, data []byte, v p
 		frame, l, err = parseAckFrequencyFrame(data, v)
 	case FrameTypeImmediateAck:
 		frame = &ImmediateAckFrame{}
+	case FrameTypePathAbandon, FrameTypePathStatusBackup, FrameTypePathStatusAvailable,
+		FrameTypePathNewConnectionID, FrameTypePathRetireConnectionID, FrameTypeMaxPathID,
+		FrameTypePathsBlocked, FrameTypePathCIDsBlocked:
+		frame, l, err = parseMultipathFrame(data, frameType, v)
 	default:
 		err = errUnknownFrameType
 	}
@@ -187,6 +209,12 @@ func (p *FrameParser) ParseLessCommonFrame(frameType FrameType, data []byte, v p
 		}
 	}
 	return frame, l, err
+}
+
+// SetMultipath enables the parsing of the frames of the multipath extension (RFC 10069).
+// It is called once both endpoints announced initial_max_path_id.
+func (p *FrameParser) SetMultipath(enabled bool) {
+	p.supportsMultipath = enabled
 }
 
 // SetAckDelayExponent sets the acknowledgment delay exponent (sent in the transport parameters).

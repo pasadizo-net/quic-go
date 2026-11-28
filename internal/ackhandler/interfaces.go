@@ -41,9 +41,18 @@ type SentPacketHandler interface {
 
 	MigratedPath(now monotime.Time, initialMaxPacketSize protocol.ByteCount)
 
+	// SetPeerAddressValidated lifts the anti-amplification limit of a server
+	// once the client's address was validated with a PATH_CHALLENGE.
+	SetPeerAddressValidated()
+
 	SetCongestionControl(congestion.CongestionControl)
 
 	// UpdateAppLimited is called after every attempt to send packets. The congestion
 	// controller is notified on the packets sent while the connection is application-limited.
 	UpdateAppLimited(now monotime.Time, hasPendingData bool)
+
+	// RequeueOutstanding, PTOCount and BytesInFlight are used by the multipath extension (RFC 10069).
+	RequeueOutstanding(now monotime.Time)
+	PTOCount() uint32
+	BytesInFlight() uint64
 }

@@ -49,7 +49,7 @@ func (t FrameType) isValidRFC9000() bool {
 }
 
 func (t FrameType) IsAckFrameType() bool {
-	return t == FrameTypeAck || t == FrameTypeAckECN
+	return t == FrameTypeAck || t == FrameTypeAckECN || t.IsPathAckFrameType()
 }
 
 func (t FrameType) IsDatagramFrameType() bool {
@@ -67,6 +67,10 @@ func (t FrameType) isAllowedAtEncLevel(encLevel protocol.EncryptionLevel) bool {
 			return false
 		}
 	case protocol.Encryption0RTT:
+		// RFC 10069, Section 4: the multipath frames are only sent in 1-RTT packets.
+		if t.IsMultipathFrameType() {
+			return false
+		}
 		switch t {
 		case FrameTypeCrypto, FrameTypeAck, FrameTypeAckECN, FrameTypeNewToken, FrameTypePathResponse, FrameTypeRetireConnectionID, FrameTypeHandshakeDone:
 			return false

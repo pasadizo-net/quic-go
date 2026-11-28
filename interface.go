@@ -217,6 +217,16 @@ type Config struct {
 	// Client side only; it has no effect on a listener. Because it pins the
 	// values above, settings that conflict with Chrome's are ignored.
 	ChromeParrot bool
+
+	// EnableMultipath announces the multipath extension of RFC 10069 (initial_max_path_id).
+	// When both endpoints announce it, the client can open more paths with [Conn.OpenPath]
+	// and both endpoints send on all of them. It cannot be combined with ChromeParrot,
+	// which uses zero-length connection IDs.
+	EnableMultipath bool
+	// MaxPathID is the initial_max_path_id an endpoint with EnableMultipath announces:
+	// the peer may use the path IDs 0 to MaxPathID at the same time.
+	// If zero, DefaultMaxPathID is used.
+	MaxPathID uint32
 }
 
 // ClientInfo contains information about an incoming connection attempt.
@@ -255,4 +265,6 @@ type ConnectionState struct {
 	Version Version
 	// GSO says if generic segmentation offload is used.
 	GSO bool
+	// Multipath says if both endpoints announced the multipath extension of RFC 10069.
+	Multipath bool
 }

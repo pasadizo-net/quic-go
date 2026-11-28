@@ -238,3 +238,42 @@ func unpackLongHeader(hd headerDecryptor, hdr *wire.Header, data []byte) (*wire.
 	}
 	return extHdr, parseErr
 }
+
+// UnpackShortHeaderPath unpacks a 1-RTT packet received on a path other than path 0
+// of the multipath extension (RFC 10069). largestPN is the largest packet number
+// received on that path, which every path has its own space of.
+func (u *packetUnpacker) UnpackShortHeaderPath(
+	rcvTime monotime.Time,
+	data []byte,
+	pathID protocol.PathID,
+	largestPN protocol.PacketNumber,
+) (protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, []byte, error) {
+	o, err := u.cs.Get1RTTOpener()
+	if err != nil {
+		return 0, 0, 0, nil, err
+	}
+	opener, ok := o.(handshake.PathShortHeaderOpener)
+	if !ok {
+		return 0, 0, 0, nil, handshake.ErrMultipathUnsupportedAEAD
+	}
+	l, pn, pnLen, kp, parseErr := u.unpackShortHeader(opener, data)
+	// As in unpackShortHeaderPacket, continue with invalid reserved bits to avoid a timing side channel.
+	if parseErr != nil && parseErr != wire.ErrInvalidReservedBits {
+		return 0, 0, 0, nil, &headerParseError{parseErr}
+	}
+	pn = protocol.DecodePacketNumber(pnLen, largestPN, pn)
+	decrypted, err := opener.OpenPath(data[l:l], data[l:], rcvTime, pathID, pn, kp, data[:l])
+	if err != nil {
+		return 0, 0, 0, nil, err
+	}
+	if parseErr != nil {
+		return 0, 0, 0, nil, parseErr
+	}
+	if len(decrypted) == 0 {
+		return 0, 0, 0, nil, &qerr.TransportError{
+			ErrorCode:    qerr.ProtocolViolation,
+			ErrorMessage: "empty packet",
+		}
+	}
+	return pn, pnLen, kp, decrypted, nil
+}

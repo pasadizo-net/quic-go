@@ -49,10 +49,12 @@ type updatableAEAD struct {
 
 	lowestRcvdWithCurrentKey protocol.PacketNumber
 	firstSentWithCurrentKey  protocol.PacketNumber
-	numRcvdWithCurrentKey    uint64
-	numSentWithCurrentKey    uint64
-	rcvAEAD                  cipher.AEAD
-	sendAEAD                 cipher.AEAD
+	// sentWithCurrentKey says if any packet, on any path, was sent with the current keys.
+	sentWithCurrentKey    bool
+	numRcvdWithCurrentKey uint64
+	numSentWithCurrentKey uint64
+	rcvAEAD               cipher.AEAD
+	sendAEAD              cipher.AEAD
 	// caches cipher.AEAD.Overhead(). This speeds up calls to Overhead().
 	aeadOverhead int
 
@@ -110,6 +112,7 @@ func (a *updatableAEAD) rollKeys() {
 	a.keyPhase++
 	a.lowestRcvdWithCurrentKey = protocol.InvalidPacketNumber
 	a.firstSentWithCurrentKey = protocol.InvalidPacketNumber
+	a.sentWithCurrentKey = false
 	a.numRcvdWithCurrentKey = 0
 	a.numSentWithCurrentKey = 0
 	a.prevRcvAEAD = a.rcvAEAD
@@ -188,22 +191,28 @@ func (a *updatableAEAD) Open(dst, src []byte, rcvTime monotime.Time, pn protocol
 	return dec, err
 }
 
-func (a *updatableAEAD) open(dst, src []byte, rcvTime monotime.Time, pn protocol.PacketNumber, kp protocol.KeyPhaseBit, ad []byte) ([]byte, error) {
-	if a.prevRcvAEAD != nil && !a.prevRcvAEADExpiry.IsZero() && rcvTime.After(a.prevRcvAEADExpiry) {
-		a.prevRcvAEAD = nil
-		a.logger.Debugf("Dropping key phase %d", a.keyPhase-1)
-		a.prevRcvAEADExpiry = 0
-		if a.qlogger != nil {
-			a.qlogger.RecordEvent(qlog.KeyDiscarded{
-				KeyType:  qlog.KeyTypeClient1RTT,
-				KeyPhase: a.keyPhase - 1,
-			})
-			a.qlogger.RecordEvent(qlog.KeyDiscarded{
-				KeyType:  qlog.KeyTypeServer1RTT,
-				KeyPhase: a.keyPhase - 1,
-			})
-		}
+// maybeDropPrevKeys drops the keys of the previous key phase once their drop timer expired.
+func (a *updatableAEAD) maybeDropPrevKeys(rcvTime monotime.Time) {
+	if a.prevRcvAEAD == nil || a.prevRcvAEADExpiry.IsZero() || !rcvTime.After(a.prevRcvAEADExpiry) {
+		return
 	}
+	a.prevRcvAEAD = nil
+	a.logger.Debugf("Dropping key phase %d", a.keyPhase-1)
+	a.prevRcvAEADExpiry = 0
+	if a.qlogger != nil {
+		a.qlogger.RecordEvent(qlog.KeyDiscarded{
+			KeyType:  qlog.KeyTypeClient1RTT,
+			KeyPhase: a.keyPhase - 1,
+		})
+		a.qlogger.RecordEvent(qlog.KeyDiscarded{
+			KeyType:  qlog.KeyTypeServer1RTT,
+			KeyPhase: a.keyPhase - 1,
+		})
+	}
+}
+
+func (a *updatableAEAD) open(dst, src []byte, rcvTime monotime.Time, pn protocol.PacketNumber, kp protocol.KeyPhaseBit, ad []byte) ([]byte, error) {
+	a.maybeDropPrevKeys(rcvTime)
 	binary.BigEndian.PutUint64(a.nonceBuf[:], uint64(pn))
 	if kp != a.keyPhase.Bit() {
 		if a.keyPhase > 0 && a.lowestRcvdWithCurrentKey == protocol.InvalidPacketNumber || pn < a.lowestRcvdWithCurrentKey {
@@ -223,7 +232,7 @@ func (a *updatableAEAD) open(dst, src []byte, rcvTime monotime.Time, pn protocol
 			return nil, ErrDecryptionFailed
 		}
 		// Opening succeeded. Check if the peer was allowed to update.
-		if a.keyPhase > 0 && a.firstSentWithCurrentKey == protocol.InvalidPacketNumber {
+		if a.keyPhase > 0 && !a.sentWithCurrentKey {
 			return nil, &qerr.TransportError{
 				ErrorCode:    qerr.KeyUpdateError,
 				ErrorMessage: "keys updated too quickly",
@@ -277,6 +286,7 @@ func (a *updatableAEAD) Seal(dst, src []byte, pn protocol.PacketNumber, ad []byt
 	if a.firstPacketNumber == protocol.InvalidPacketNumber {
 		a.firstPacketNumber = pn
 	}
+	a.sentWithCurrentKey = true
 	a.numSentWithCurrentKey++
 	binary.BigEndian.PutUint64(a.nonceBuf[:], uint64(pn))
 	// The AEAD we're using here will be the qtls.aeadAESGCM13.

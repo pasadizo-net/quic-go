@@ -18,12 +18,16 @@ type AckFrame struct {
 	DelayTime time.Duration
 
 	ECT0, ECT1, ECNCE uint64
+
+	// IsPathAck makes the frame a PATH_ACK frame of RFC 10069 for the path PathID.
+	IsPathAck bool
+	PathID    protocol.PathID
 }
 
 // parseAckFrame reads an ACK frame
 func parseAckFrame(frame *AckFrame, b []byte, typ FrameType, ackDelayExponent uint8, _ protocol.Version) (int, error) {
 	startLen := len(b)
-	ecn := typ == FrameTypeAckECN
+	ecn := typ == FrameTypeAckECN || typ == FrameTypePathAckECN
 
 	la, l, err := quicvarint.Parse(b)
 	if err != nil {
@@ -121,10 +125,18 @@ func parseAckFrame(frame *AckFrame, b []byte, typ FrameType, ackDelayExponent ui
 // Append appends an ACK frame.
 func (f *AckFrame) Append(b []byte, _ protocol.Version) ([]byte, error) {
 	hasECN := f.ECT0 > 0 || f.ECT1 > 0 || f.ECNCE > 0
-	if hasECN {
+	switch {
+	case f.IsPathAck && hasECN:
+		b = append(b, byte(FrameTypePathAckECN))
+	case f.IsPathAck:
+		b = append(b, byte(FrameTypePathAck))
+	case hasECN:
 		b = append(b, byte(FrameTypeAckECN))
-	} else {
+	default:
 		b = append(b, byte(FrameTypeAck))
+	}
+	if f.IsPathAck {
+		b = quicvarint.Append(b, uint64(f.PathID))
 	}
 	b = quicvarint.Append(b, uint64(f.LargestAcked()))
 	b = quicvarint.Append(b, encodeAckDelay(f.DelayTime))
@@ -158,6 +170,9 @@ func (f *AckFrame) Length(_ protocol.Version) protocol.ByteCount {
 	// The number of ACK ranges is limited to 64, which guarantees that the
 	// ACK Range Count value can be encoded in a single byte varint.
 	length := 1 + quicvarint.Len(uint64(largestAcked)) + quicvarint.Len(encodeAckDelay(f.DelayTime)) + 1
+	if f.IsPathAck {
+		length += quicvarint.Len(uint64(f.PathID))
+	}
 
 	lowestInFirstRange := f.AckRanges[0].Smallest
 	length += quicvarint.Len(uint64(largestAcked - lowestInFirstRange))
@@ -187,6 +202,9 @@ func (f *AckFrame) numEncodableAckRanges(maxSize protocol.ByteCount) int {
 	// We just assume the worst case scenario: every varint is encoded to 8 bytes.
 	// If the result is still smaller than the maximum ACK frame size, the actual ACK frame will definitely fit.
 	length := 1 + 8 /* largest acked */ + 8 /* delay */ + 1 /* ack range count */ + 8 /* first range */
+	if f.IsPathAck {
+		length += 8
+	}
 	if f.ECT0 > 0 || f.ECT1 > 0 || f.ECNCE > 0 {
 		length += 8 + 8 + 8
 	}
@@ -198,6 +216,9 @@ func (f *AckFrame) numEncodableAckRanges(maxSize protocol.ByteCount) int {
 
 	// Slow path: Calculate the exact length of the ACK frame.
 	length = 1 + quicvarint.Len(uint64(f.LargestAcked())) + quicvarint.Len(encodeAckDelay(f.DelayTime)) + 1
+	if f.IsPathAck {
+		length += quicvarint.Len(uint64(f.PathID))
+	}
 	_, firstRange := f.encodeAckRange(0)
 	length += quicvarint.Len(firstRange)
 	if f.ECT0 > 0 || f.ECT1 > 0 || f.ECNCE > 0 {
@@ -282,6 +303,8 @@ func (f *AckFrame) AcksPacket(p protocol.PacketNumber) bool {
 }
 
 func (f *AckFrame) Reset() {
+	f.IsPathAck = false
+	f.PathID = 0
 	f.DelayTime = 0
 	f.ECT0 = 0
 	f.ECT1 = 0

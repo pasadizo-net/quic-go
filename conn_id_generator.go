@@ -43,7 +43,10 @@ type connIDGenerator struct {
 	highestSeq  uint64
 	connRunners connRunners
 
-	activeSrcConnIDs        map[uint64]protocol.ConnectionID
+	activeSrcConnIDs map[uint64]protocol.ConnectionID
+	// pathSrcConnIDs are the connection IDs issued for the paths other than path 0
+	// of the multipath extension (RFC 10069), and the path each belongs to.
+	pathSrcConnIDs          map[protocol.ConnectionID]protocol.PathID
 	connIDsToRetire         []connIDToRetire      // sorted by t
 	initialClientDestConnID protocol.ConnectionID // invalid for the client
 
@@ -163,6 +166,7 @@ func (m *connIDGenerator) RemoveRetiredConnIDs(now monotime.Time) {
 			break
 		}
 		m.connRunners.RemoveConnectionID(c.connID)
+		delete(m.pathSrcConnIDs, c.connID)
 		m.connIDsToRetire = m.connIDsToRetire[1:]
 	}
 }
@@ -172,6 +176,9 @@ func (m *connIDGenerator) RemoveAll() {
 		m.connRunners.RemoveConnectionID(m.initialClientDestConnID)
 	}
 	for _, connID := range m.activeSrcConnIDs {
+		m.connRunners.RemoveConnectionID(connID)
+	}
+	for connID := range m.pathSrcConnIDs {
 		m.connRunners.RemoveConnectionID(connID)
 	}
 	for _, c := range m.connIDsToRetire {
@@ -185,6 +192,9 @@ func (m *connIDGenerator) ReplaceWithClosed(connClose []byte, expiry time.Durati
 		connIDs = append(connIDs, m.initialClientDestConnID)
 	}
 	for _, connID := range m.activeSrcConnIDs {
+		connIDs = append(connIDs, connID)
+	}
+	for connID := range m.pathSrcConnIDs {
 		connIDs = append(connIDs, connID)
 	}
 	for _, c := range m.connIDsToRetire {
@@ -215,5 +225,58 @@ func (m *connIDGenerator) AddConnRunner(runner connRunner, h *pathReceiver) bool
 	for _, connID := range m.activeSrcConnIDs {
 		runner.Add(connID, h)
 	}
+	for connID := range m.pathSrcConnIDs {
+		runner.Add(connID, h)
+	}
 	return true
+}
+
+// RemoveConnRunner removes every connection ID of the connection from a Transport
+// that AddConnRunner added, when a path that used the Transport is deleted.
+// An owned Transport is closed afterwards, and Transport.close would otherwise
+// destroy the connection from its own run loop and wait for it forever.
+func (m *connIDGenerator) RemoveConnRunner(runner connRunner) {
+	if _, ok := m.connRunners[runner]; !ok {
+		return
+	}
+	delete(m.connRunners, runner)
+	if m.initialClientDestConnID.Valid() {
+		runner.Remove(m.initialClientDestConnID)
+	}
+	for _, connID := range m.activeSrcConnIDs {
+		runner.Remove(connID)
+	}
+	for connID := range m.pathSrcConnIDs {
+		runner.Remove(connID)
+	}
+	for _, c := range m.connIDsToRetire {
+		runner.Remove(c.connID)
+	}
+}
+
+// NewPathConnID generates a connection ID for a path other than path 0 of the
+// multipath extension and registers it with every Transport the connection uses.
+func (m *connIDGenerator) NewPathConnID(id protocol.PathID) (protocol.ConnectionID, protocol.StatelessResetToken, error) {
+	connID, err := m.generator.GenerateConnectionID()
+	if err != nil {
+		return protocol.ConnectionID{}, protocol.StatelessResetToken{}, err
+	}
+	if m.pathSrcConnIDs == nil {
+		m.pathSrcConnIDs = make(map[protocol.ConnectionID]protocol.PathID)
+	}
+	m.pathSrcConnIDs[connID] = id
+	m.connRunners.AddConnectionID(connID)
+	return connID, m.statelessResetter.GetStatelessResetToken(connID), nil
+}
+
+// PathOf returns the path of a connection ID issued with NewPathConnID.
+// Connection IDs of path 0 are not in it.
+func (m *connIDGenerator) PathOf(connID protocol.ConnectionID) (protocol.PathID, bool) {
+	id, ok := m.pathSrcConnIDs[connID]
+	return id, ok
+}
+
+// RetirePathConnID stops accepting packets for a connection ID of a path other than path 0 at the expiry time.
+func (m *connIDGenerator) RetirePathConnID(connID protocol.ConnectionID, expiry monotime.Time) {
+	m.queueConnIDForRetiring(connID, expiry)
 }

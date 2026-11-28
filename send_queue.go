@@ -3,6 +3,7 @@ package quic
 import (
 	"errors"
 	"net"
+	"sync/atomic"
 
 	"github.com/sagernet/quic-go/internal/protocol"
 	"github.com/sagernet/quic-go/internal/udp"
@@ -29,6 +30,13 @@ type sendQueue struct {
 	runStopped  chan struct{} // runStopped when the run loop returns
 	available   chan struct{}
 	conn        sendConn
+
+	// lossOnWriteError makes a failed write count as a lost packet instead of
+	// ending the run loop, which closes the connection. The multipath extension
+	// sets it: a path whose socket fails (an interface going down, a firewall
+	// rejecting the packets) is then detected as failed by loss recovery, and the
+	// other paths carry its packets.
+	lossOnWriteError atomic.Bool
 }
 
 var _ sender = &sendQueue{}
@@ -94,7 +102,8 @@ func (h *sendQueue) Run() error {
 				// 1. Checking for "datagram too large" message from the kernel, as such,
 				// 2. Path MTU discovery,and
 				// 3. Eventual detection of loss PingFrame.
-				if _, tooLarge := errors.AsType[*DatagramTooLargeError](err); !udp.IsSendMsgSizeErr(err) && !udp.IsNoBufferSpaceErr(err) && !udp.IsConnRefusedErr(err) && !tooLarge {
+				if _, tooLarge := errors.AsType[*DatagramTooLargeError](err); !udp.IsSendMsgSizeErr(err) && !udp.IsNoBufferSpaceErr(err) && !udp.IsConnRefusedErr(err) && !tooLarge &&
+					!h.lossOnWriteError.Load() {
 					return err
 				}
 			}
