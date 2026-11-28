@@ -231,6 +231,29 @@ func (m *connIDGenerator) AddConnRunner(runner connRunner, h *pathReceiver) bool
 	return true
 }
 
+// RemoveConnRunner removes every connection ID of the connection from a Transport
+// that AddConnRunner added, when a path that used the Transport is deleted.
+// An owned Transport is closed afterwards, and Transport.close would otherwise
+// destroy the connection from its own run loop and wait for it forever.
+func (m *connIDGenerator) RemoveConnRunner(runner connRunner) {
+	if _, ok := m.connRunners[runner]; !ok {
+		return
+	}
+	delete(m.connRunners, runner)
+	if m.initialClientDestConnID.Valid() {
+		runner.Remove(m.initialClientDestConnID)
+	}
+	for _, connID := range m.activeSrcConnIDs {
+		runner.Remove(connID)
+	}
+	for connID := range m.pathSrcConnIDs {
+		runner.Remove(connID)
+	}
+	for _, c := range m.connIDsToRetire {
+		runner.Remove(c.connID)
+	}
+}
+
 // NewPathConnID generates a connection ID for a path other than path 0 of the
 // multipath extension and registers it with every Transport the connection uses.
 func (m *connIDGenerator) NewPathConnID(id protocol.PathID) (protocol.ConnectionID, protocol.StatelessResetToken, error) {

@@ -2124,8 +2124,16 @@ func (c *Conn) handleFrame(
 	case *wire.PathChallengeFrame:
 		pathChallenge = frame
 	case *wire.PathResponseFrame:
-		if c.mp != nil && c.mp.handlePathResponse(frame, rcvTime) {
-			break
+		if c.mp != nil {
+			if c.mp.handlePathResponse(frame, rcvTime) {
+				break
+			}
+			// With multipath, a PATH_RESPONSE can answer a retransmitted PATH_CHALLENGE
+			// of a path that is already validated or deleted. It is ignored then, unless
+			// path 0 is being validated (RFC 9000, Section 19.18 allows both).
+			if !c.validatingPath0() {
+				break
+			}
 		}
 		err = c.handlePathResponseFrame(frame)
 	case *wire.NewTokenFrame:
@@ -2298,6 +2306,14 @@ func (c *Conn) handlePathResponseFrame(f *wire.PathResponseFrame) error {
 	default:
 		panic("unreachable")
 	}
+}
+
+// validatingPath0 says if path 0 has a path manager that expects PATH_RESPONSEs.
+func (c *Conn) validatingPath0() bool {
+	if c.perspective == protocol.PerspectiveClient {
+		return c.pathManagerOutgoing.Load() != nil
+	}
+	return c.pathManager != nil
 }
 
 func (c *Conn) handlePathResponseFrameClient(f *wire.PathResponseFrame) error {
@@ -2596,6 +2612,15 @@ func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error
 		return &qerr.TransportError{
 			ErrorCode:    qerr.TransportParameterError,
 			ErrorMessage: err.Error(),
+		}
+	}
+	// RFC 10069, Section 2: multipath needs connection IDs, so a peer that announces
+	// it while it uses zero-length connection IDs violates the protocol. Without
+	// EnableMultipath the transport parameter is ignored, as upstream does.
+	if c.config.EnableMultipath && params.EnableMultipath && params.InitialSourceConnectionID.Len() == 0 {
+		return &qerr.TransportError{
+			ErrorCode:    qerr.ProtocolViolation,
+			ErrorMessage: "initial_max_path_id with a zero-length connection ID",
 		}
 	}
 

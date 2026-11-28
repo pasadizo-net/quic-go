@@ -41,6 +41,10 @@ type SentPacketHandler interface {
 
 	MigratedPath(now monotime.Time, initialMaxPacketSize protocol.ByteCount)
 
+	// SetPeerAddressValidated lifts the anti-amplification limit of a server
+	// once the client's address was validated with a PATH_CHALLENGE.
+	SetPeerAddressValidated()
+
 	SetCongestionControl(congestion.CongestionControl)
 
 	// UpdateAppLimited is called after every attempt to send packets. The congestion

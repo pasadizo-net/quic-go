@@ -85,10 +85,15 @@ type mpPath struct {
 	peerRetirePrio uint64
 
 	// Network and recovery state, set when the path is first used. Path 0 uses the connection's.
-	conn        sendConn
-	sendQueue   sender
-	transport   *Transport // the client's Transport of the path
-	ownsTr      bool
+	conn      sendConn
+	sendQueue sender
+	transport *Transport // the client's Transport of the path
+	ownsTr    bool
+	// migrated is set while a path that moved to a new address of the peer is validated again.
+	migrated bool
+	// addedRunner is set when opening the path registered the connection's
+	// connection IDs on transport, which deleting the path then removes.
+	addedRunner bool
 	stopForward chan struct{}
 	// queueFull is set when the scheduler found the path's send queue full;
 	// the run loop is woken when it has room again.
@@ -357,7 +362,7 @@ func (m *multipath) addPeerConnID(f *wire.PathNewConnectionIDFrame) error {
 		}
 	}
 	p.peerConnIDs = append(p.peerConnIDs, mpPeerConnID{seq: f.SequenceNumber, connID: f.ConnectionID})
-	slices.SortFunc(p.peerConnIDs, func(a, b mpPeerConnID) int { return int(a.seq) - int(b.seq) })
+	slices.SortFunc(p.peerConnIDs, func(a, b mpPeerConnID) int { return cmp.Compare(a.seq, b.seq) })
 	if f.RetirePriorTo > p.peerRetirePrio {
 		p.peerRetirePrio = f.RetirePriorTo
 		kept := p.peerConnIDs[:0]
@@ -437,7 +442,10 @@ func (m *multipath) open(p *mpPath, conn sendConn, cc congestion.CongestionContr
 		c.config.initialPacketSize(),
 		p.rttStats,
 		p.stats,
-		true,  // the anti-amplification limit is enforced by sending only probes before validation
+		// RFC 10069, Section 3.1: a server sends at most three times the bytes it
+		// received on a path until the path is validated. The client opened the
+		// path, so its own limit does not apply.
+		c.perspective == protocol.PerspectiveClient,
 		false, // ECN is only used on path 0
 		p.rph.IgnorePacketsBelow,
 		c.perspective,
@@ -513,6 +521,18 @@ func (m *multipath) handlePathResponse(f *wire.PathResponseFrame, now monotime.T
 			continue
 		}
 		p.state = mpPathActive
+		p.sph.SetPeerAddressValidated()
+		if p.migrated {
+			// RFC 10069, Section 3.1.2: the new address has a new RTT and capacity.
+			p.migrated = false
+			p.sph.MigratedPath(now, m.c.config.initialPacketSize())
+			m.mx.Lock()
+			newCC := m.newCC
+			m.mx.Unlock()
+			if newCC != nil {
+				p.sph.SetCongestionControl(newCC())
+			}
+		}
 		m.c.logger.Debugf("Path %d validated", p.id)
 		if p.handle != nil {
 			p.handle.setValidated()
@@ -598,18 +618,32 @@ func (m *multipath) deletePath(p *mpPath, now monotime.Time) error {
 	for _, connID := range p.localConnIDs {
 		c.connIDGenerator.RetirePathConnID(connID, now)
 	}
-	m.stopPath(p)
+	m.stopPath(p, true)
 	m.localMaxPathID++
 	c.queueControlFrame(&wire.MaxPathIDFrame{MaximumPathID: m.localMaxPathID})
 	return m.issueConnIDs()
 }
 
-func (m *multipath) stopPath(p *mpPath) {
+// stopPath stops a path's send queue and closes its Transport if the path owns it.
+// When the path is deleted while the connection lives, unregister removes the
+// connection's connection IDs from the Transport first; when the connection
+// closed, they were already replaced with the closed connection's handlers.
+func (m *multipath) stopPath(p *mpPath, unregister bool) {
 	m.stopQueue(p)
-	if p.ownsTr && p.transport != nil {
-		p.transport.Close()
-		p.transport = nil
+	if p.transport == nil {
+		return
 	}
+	// The connection's connection IDs leave the Transport first: closing an owned
+	// Transport destroys every connection still registered on it, and this
+	// connection's destroy waits for the run loop, which is the caller.
+	if unregister && p.addedRunner {
+		m.c.connIDGenerator.RemoveConnRunner((*packetHandlerMap)(p.transport))
+		p.addedRunner = false
+	}
+	if p.ownsTr {
+		p.transport.Close()
+	}
+	p.transport = nil
 }
 
 // closeQueues stops the send queues of the paths when the connection closes,
@@ -637,7 +671,7 @@ func (m *multipath) stopQueue(p *mpPath) {
 func (m *multipath) close() {
 	for _, p := range m.paths {
 		if p.id != 0 {
-			m.stopPath(p)
+			m.stopPath(p, false)
 		}
 		if p.handle != nil {
 			p.handle.setClosed(ErrPathAbandoned)
@@ -772,7 +806,7 @@ func (m *multipath) openRequested(r *mpOpenRequest, now monotime.Time) error {
 	if r.tr.connIDLen != c.srcConnIDLen {
 		return fmt.Errorf("the Transport uses %d byte connection IDs, the connection %d", r.tr.connIDLen, c.srcConnIDLen)
 	}
-	c.connIDGenerator.AddConnRunner((*packetHandlerMap)(r.tr), &pathReceiver{Conn: c, id: pathID(p.id)})
+	p.addedRunner = c.connIDGenerator.AddConnRunner((*packetHandlerMap)(r.tr), &pathReceiver{Conn: c, id: pathID(p.id)})
 	p.transport = r.tr
 	p.ownsTr = r.ownsTr
 	p.handle = r.handle
@@ -1097,6 +1131,8 @@ func (c *Conn) waitForMultipath(ctx context.Context) error {
 	}
 	select {
 	case <-c.handshakeCompleteChan:
+	case <-c.ctx.Done():
+		return context.Cause(c.ctx)
 	case <-ctx.Done():
 		return context.Cause(ctx)
 	}

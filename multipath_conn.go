@@ -68,11 +68,14 @@ func (c *Conn) sendQueueWouldBlock() bool {
 }
 
 func (c *Conn) updateAppLimited(now monotime.Time) {
-	hasPendingData := c.framer.HasUnblockedStreamData() || c.datagramQueue.Peek() != nil
 	if c.mp == nil || !c.mp.inUse {
-		c.sentPacketHandler.UpdateAppLimited(now, c.sendQueue.WouldBlock() || hasPendingData)
+		// The same short-circuit as without multipath: the locks of the framer and
+		// the datagram queue are only taken when the send queue does not block.
+		c.sentPacketHandler.UpdateAppLimited(now,
+			c.sendQueue.WouldBlock() || c.framer.HasUnblockedStreamData() || c.datagramQueue.Peek() != nil)
 		return
 	}
+	hasPendingData := c.framer.HasUnblockedStreamData() || c.datagramQueue.Peek() != nil
 	for _, p := range c.mp.paths {
 		if p.sph != nil && (p.state == mpPathActive || p.state == mpPathValidating) {
 			p.sph.UpdateAppLimited(now, c.mp.queueOf(p).WouldBlock() || hasPendingData)
@@ -89,7 +92,6 @@ func (c *Conn) handleMultipathPacket(
 	datagramPayloadChecksum qlog.DatagramPayloadChecksum,
 ) (wasProcessed, wasQueued bool, _ error) {
 	m := c.mp
-	DebugRcvd[c.perspective-1][id].Add(1)
 	p, ok := m.paths[id]
 	if !ok {
 		return false, false, nil // a late packet of a path that was deleted
@@ -116,8 +118,16 @@ func (c *Conn) handleMultipathPacket(
 	}
 	if c.perspective == protocol.PerspectiveServer && pn > p.largestRcvd && !addrsEqual(rp.remoteAddr, p.conn.RemoteAddr()) {
 		// RFC 10069, Section 3.1.2: a new address on a path is a migration of that path (a NAT rebinding).
+		// The source address is not authenticated, so the path is validated again
+		// before data goes there: until then only PATH_CHALLENGEs are sent on it,
+		// and its data goes on the other paths.
 		c.logger.Debugf("Path %d moved from %s to %s", id, p.conn.RemoteAddr(), rp.remoteAddr)
 		p.conn.ChangeRemoteAddr(rp.remoteAddr, rp.info)
+		if p.state == mpPathActive {
+			p.state = mpPathValidating
+			p.migrated = true
+			m.newPathChallenge(p)
+		}
 	}
 	p.largestRcvd = max(p.largestRcvd, pn)
 	p.sph.ReceivedBytes(rp.Size(), rp.rcvTime)
@@ -239,7 +249,12 @@ func (c *Conn) sendPathProbes(p *mpPath, maxSize protocol.ByteCount, now monotim
 	if !ok {
 		return nil
 	}
-	if p.sph.SendMode(now) == ackhandler.SendPTOAppData {
+	switch {
+	case p.state == mpPathValidating:
+		// No data goes on a path before it is validated (RFC 10069, Section 3.1).
+		// A probe timeout sends no probe: the PATH_CHALLENGE is sent again on its
+		// own schedule below, and the path fails after mpMaxChallenges.
+	case p.sph.SendMode(now) == ackhandler.SendPTOAppData:
 		if m.hasOtherUsablePath(p) {
 			// RFC 10069, Section 5.7: the path stopped acknowledging, so its packets in flight
 			// are sent on the other paths right away instead of waiting for it, and the path
@@ -293,14 +308,7 @@ func (c *Conn) sendPathProbes(p *mpPath, maxSize protocol.ByteCount, now monotim
 	return nil
 }
 
-var DebugSent, DebugRcvd [2][4]atomic.Int64
-var DebugAckOnly [2][4]atomic.Int64
-
 func (c *Conn) sendPathPacket(p *mpPath, packet shortHeaderPacket, buf *udp.PacketBuffer, now monotime.Time) {
-	DebugSent[c.perspective-1][p.id].Add(1)
-	if packet.Ack != nil && len(packet.Frames) == 0 && len(packet.StreamFrames) == 0 {
-		DebugAckOnly[c.perspective-1][p.id].Add(1)
-	}
 	ecn := protocol.ECNUnsupported // ECN is only used on path 0
 	if p.id == 0 {
 		ecn = c.sentPacketHandler.ECNMode(true)

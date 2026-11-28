@@ -1481,6 +1481,10 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	h.setLossDetectionTimer(now)
 }
 
+func (h *sentPacketHandler) SetPeerAddressValidated() {
+	h.peerAddressValidated = true
+}
+
 func (h *sentPacketHandler) SetCongestionControl(cc congestionExt.CongestionControl) {
 	cc.SetRTTStatsProvider(h.rttStats)
 	installed := &injectedCongestionControl{CongestionControl: cc}
