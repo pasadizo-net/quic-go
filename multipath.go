@@ -1120,13 +1120,8 @@ func (c *Conn) OpenPathConn(ctx context.Context, conn net.Conn, opts *PathOption
 		}
 		return nil, err
 	}
-	pc, err := udp.WrapConnected(conn)
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
 	t := &Transport{
-		Conn:               pc.(net.PacketConn),
+		Conn:               udp.WrapConnected(conn),
 		ConnectionIDLength: c.srcConnIDLen,
 		isSingleUse:        true,
 		createdConn:        true,
