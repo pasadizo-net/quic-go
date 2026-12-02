@@ -1100,6 +1100,11 @@ type PathOptions struct {
 	// CongestionControl is the congestion controller of the path. If nil, the one
 	// SetPathCongestionControl creates is used, else quic-go's own.
 	CongestionControl congestion.CongestionControl
+	// PacketCodec is the [Transport.PacketCodec] of the Transport that
+	// OpenPathConn makes for the socket. Give it the codec of the connection's
+	// first path when the server decodes every datagram with it. OpenPath
+	// ignores it: its Transport has its own.
+	PacketCodec PacketCodec
 }
 
 // OpenPath opens a path of the multipath extension (RFC 10069) on the Transport, which
@@ -1120,16 +1125,14 @@ func (c *Conn) OpenPathConn(ctx context.Context, conn net.Conn, opts *PathOption
 		}
 		return nil, err
 	}
-	pc, err := udp.WrapConnected(conn)
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
 	t := &Transport{
-		Conn:               pc.(net.PacketConn),
+		Conn:               udp.WrapConnected(conn),
 		ConnectionIDLength: c.srcConnIDLen,
 		isSingleUse:        true,
 		createdConn:        true,
+	}
+	if opts != nil {
+		t.PacketCodec = opts.PacketCodec
 	}
 	return c.openPath(ctx, t, true, opts)
 }
