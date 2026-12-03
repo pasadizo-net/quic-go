@@ -120,6 +120,16 @@ type Transport struct {
 	// See section 10.3 of RFC 9000 for details.
 	StatelessResetKey *StatelessResetKey
 
+	// VerifyStatelessResetConnectionID, if set, is asked before a stateless reset is sent.
+	// It gets the destination connection ID of the short header packet that matched no
+	// connection, and the Transport answers that packet with a stateless reset only if it
+	// returns true. Else the packet is dropped without an answer.
+	// Set it together with a ConnectionIDGenerator whose connection IDs the callback can
+	// recognize, when the Transport must not answer a datagram that no connection of it
+	// (or of a Transport before it with the same keys) can have sent.
+	// It is called from the receive loop, so it must not block.
+	VerifyStatelessResetConnectionID func(ConnectionID) bool
+
 	// The TokenGeneratorKey is used to encrypt session resumption tokens.
 	// If no key is configured, a random key will be generated.
 	// If multiple servers are authoritative for the same domain, they should use the same key,
@@ -762,6 +772,13 @@ func (t *Transport) maybeSendStatelessReset(p receivedPacket) (statelessResetQue
 	// This includes packets that could be stateless resets.
 	if len(p.data) <= protocol.MinStatelessResetSize {
 		return false
+	}
+
+	if t.VerifyStatelessResetConnectionID != nil {
+		connID, err := wire.ParseConnectionID(p.data, t.connIDLen)
+		if err != nil || !t.VerifyStatelessResetConnectionID(connID) {
+			return false
+		}
 	}
 
 	select {
